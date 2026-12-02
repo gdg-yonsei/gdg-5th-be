@@ -5,7 +5,8 @@
 ```
 Spring ──gRPC Generate(stream ChatChunk)──▶ Gateway ──HTTPS SSE (OpenAI 호환)──▶ Gemini · OpenRouter (또는 mock-llm)
                                               │
-                                              └─ search_memory 도구 ──gRPC Retrieve──▶ RAG
+                                              ├─ search_memory 도구 ──gRPC Retrieve──▶ RAG
+                                              └─ run_python 도구 ── 프로세스 안 WASM 샌드박스 (wazero + monty)
 ```
 
 - 고정 계약: `Generate`, `Retrieve` proto는 바꾸지 않는다. 도구 실행은 gateway 내부 일이고, 사용자에게는 최종 답변 `delta`만 나간다. `done=true`는 성공했을 때 한 번만 보낸다.
@@ -26,6 +27,7 @@ Spring ──gRPC Generate(stream ChatChunk)──▶ Gateway ──HTTPS SSE (O
 | 8 | 처리율 제한 | 확장 | ⬜ |
 | 9 | 지출 한도 | 확장 | ⬜ |
 | 10 | 응답 캐싱 | 확장 | ⬜ |
+| 11 | 파이썬 코드 실행 샌드박스 (WASM) | 확장 | ✅ |
 
 - 0→1→2가 과제 본체이고, 여기까지로 팀 기능은 완성이다.
 - 확장 추천 순서: 4 재시도 → 7 분석 → 8 처리율 제한 → 5·6 폴백·서킷 브레이커 → 9·10.
@@ -40,7 +42,7 @@ main.go                 gRPC 서버 조립 (환경변수 읽기, 의존성 연�
 gateway.go              Generate RPC 구현                                                ✅
 internal/llm/           OpenAI 호환 클라이언트: 요청 JSON, SSE 파싱                       ✅
 internal/agent/         도구 루프 (Run)                                                   ✅
-internal/tools/         get_current_time, search_memory                                  ✅
+internal/tools/         get_current_time, search_memory, run_python(python.go)            ✅
 cmd/mockllm/            mock provider (compose 서비스 mock-llm, 같은 이미지의 /mockllm)   ✅
 internal/router/        모델 선택 규칙                                                    ⬜
 internal/resilience/    retry, breaker, fallback                                         ⬜
@@ -194,7 +196,7 @@ for round := 0; ; round++ {
 - gRPC는 `otelgrpc` 핸들러를 서버와 RAG 클라이언트에 한 줄씩 붙이면 자동 계측되고, Spring도 OTel을 쓰면 하나의 trace로 이어진다.
 - metrics: 요청 수, 에러 수, TTFT, 도구 호출 수, 토큰 수
 - compose에 Jaeger 컨테이너를 붙여 `localhost:16686`에서 확인한다.
-- go.mod가 `go 1.23.0`(Docker 이미지 Go 1.23)이라 이 버전을 지원하는 OTel 버전을 골라야 한다.
+- go.mod가 `go 1.25.1`(Docker 이미지 Go 1.25, monty-go 때문에 올림)이라 이 버전을 지원하는 OTel 버전을 골라야 한다.
 
 **함정**
 - 도구 루프는 모델 호출이 여러 번이라 토큰·비용을 **라운드별로 합산**해야 한다.
@@ -237,3 +239,37 @@ for round := 0; ; round++ {
 - **도구를 쓴 응답은 캐시하지 않는다.** 현재 시각이나 메모리 검색 결과는 매번 달라진다.
 - temperature > 0이면 캐시하는 게 의미상 맞는지 정해야 한다(기본은 0일 때만).
 - 대화 맥락이 매번 달라서 실제 적중률은 낮다. 그래서 캐시 적중률이 **이걸 정직하게 보여주는 지표**가 된다.
+
+## 11. 파이썬 코드 실행 샌드박스 (WASM)
+
+모델이 짠 파이썬 코드를 실행하는 `run_python` 도구다. 계산·날짜 계산처럼 모델이 추측하면 틀리는 문제를 실제 실행 결과로 답하게 한다.
+
+**현재 상태** (`internal/tools/python.go`)
+```
+gateway 프로세스 (Go)
+└─ wazero (순수 Go WASM 런타임, CGO 없음)
+   └─ monty.wasm (Pydantic 의 Rust 파이썬 인터프리터를 WASM 으로 컴파일, 5MB, go:embed)
+      └─ 모델이 짠 코드
+```
+- 라이브러리: `github.com/fugue-labs/monty-go` v0.3.0 (Go 1.25 필요 → go.mod·Dockerfile 을 1.25 로 올림).
+- 서버 시작 때 WASM 을 한 번 컴파일(약 1초)하고, 실행마다 새 인스턴스를 만든다. 실행끼리 상태가 섞이지 않고 동시 요청도 안전하다.
+- 인자 `{"code": "…"}` → 결과 `{"stdout": "…", "result": 마지막 식의 값, "error": "…"}`.
+  - 파이썬 예외·한도 초과는 Go 에러가 아니라 결과의 `error` 로 돌려준다. 모델이 traceback 을 보고 코드를 고칠 수 있다.
+  - 사용자가 연결을 끊은 경우(ctx Canceled)만 Go 에러로 끝낸다.
+- 한도: 3초(ctx 로 강제 종료), 메모리 32MiB, 재귀 200, 출력 4KiB(넘으면 자르고 표시).
+
+**격리 원리**
+- WASM 코드는 자기 선형 메모리(바이트 배열 하나) 밖을 주소로 가리킬 수 없고, syscall 명령이 없다.
+- 바깥과 닿는 길은 호스트가 넘긴 함수뿐이다. 여기서는 print 출력만 받는다(`WithPrintFunc`).
+- 파일·환경변수 접근(`pathlib`, `os.getenv`)은 monty 가 호스트에 OS 호출을 요청하는데, 처리 함수를 주지 않아서 에러가 된다. `socket` 같은 모듈은 아예 없다.
+
+**함정**
+- 파이썬 일부만 지원한다. 지원: 기본 문법, 컴프리헨션, 클래스(상속 제외), `math`·`json`·`re`·`datetime`·`itertools` 등. 미지원: 상속, `yield`, `match`, `eval`/`exec`, 서드파티 라이브러리(numpy 등).
+- `float('inf')`, `nan` 은 결과 JSON 으로 못 넘어온다.
+- WASM 안의 시계는 실제 시각이 아니다. 현재 시각이 필요하면 `get_current_time` 을 먼저 쓰게 한다.
+- monty·monty-go 모두 아직 0.x 이고 독립 보안 감사 기록은 없다. 한도는 우리가 직접 건다.
+
+**완료 확인**
+- `go test ./internal/tools -run Python -v`: 출력, 마지막 식, 예외, 차단(무한 루프·메모리 폭탄·깊은 재귀·파일·환경변수·socket), 긴 출력 자르기.
+- mock: "계산" 이 들어간 질문 → `run_python` 호출 → `{"stdout":"1060\n"}`.
+- Gemini `gemini-3.1-flash-lite`: "1부터 100까지 소수의 합을 정확히 계산해줘" → `run_python` 호출 후 1,060. "12월 2일부터 크리스마스까지 며칠?" → 23일.

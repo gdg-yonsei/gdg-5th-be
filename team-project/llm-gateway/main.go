@@ -1,7 +1,8 @@
 // llm-gateway 는 Spring 에게 gRPC Generate 를 제공하고, 뒤에서 LLM·RAG 를 호출하는 서버다.
 //
 //	Spring ──gRPC──▶ gateway(:50051) ──HTTP/SSE──▶ LLM (OpenRouter·Gemini·mockllm)
-//	                                 └──gRPC─────▶ RAG (search_memory 도구)
+//	                                 ├──gRPC─────▶ RAG (search_memory 도구)
+//	                                 └──(프로세스 안) WASM 파이썬 샌드박스 (run_python 도구)
 //
 // 환경변수
 //
@@ -24,6 +25,7 @@ import (
 
 	pb "example.com/team/llm-gateway/gen"
 	"example.com/team/llm-gateway/internal/llm"
+	"example.com/team/llm-gateway/internal/tools"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
@@ -62,21 +64,29 @@ func run() error {
 	}
 	defer ragConn.Close()
 
-	// 2. gRPC 서버에 서비스 등록
+	// 2. 파이썬 샌드박스. WASM 인터프리터 컴파일에 1초쯤 걸려서 시작할 때 한 번만 한다
+	py, err := tools.NewRunPython()
+	if err != nil {
+		return err
+	}
+	defer py.Close()
+
+	// 3. gRPC 서버에 서비스 등록
 	server := grpc.NewServer()
 	pb.RegisterLlmGatewayServer(server, &gateway{
 		llm: llm.New(llmURL, os.Getenv("LLM_API_KEY"), model),
 		rag: pb.NewRagServiceClient(ragConn),
+		py:  py,
 	})
 	healthpb.RegisterHealthServer(server, health.NewServer()) // 기본 상태가 SERVING
 
-	// 3. 포트 열기
+	// 4. 포트 열기
 	lis, err := net.Listen("tcp", port)
 	if err != nil {
 		return err
 	}
 
-	// 4. Ctrl+C 나 docker stop(SIGTERM) 이 오면 ctx 가 취소된다 → GracefulStop
+	// 5. Ctrl+C 나 docker stop(SIGTERM) 이 오면 ctx 가 취소된다 → GracefulStop
 	//    GracefulStop: 새 요청은 거절하고, 진행 중인 스트림이 끝날 때까지 기다린다
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -86,7 +96,7 @@ func run() error {
 		server.GracefulStop()
 	}()
 
-	// 5. 요청 받기 시작. GracefulStop 이 끝나야 리턴한다
+	// 6. 요청 받기 시작. GracefulStop 이 끝나야 리턴한다
 	log.Printf("listening on %s (llm=%s model=%q rag=%s)", port, llmURL, model, ragAddr)
 	return server.Serve(lis)
 }

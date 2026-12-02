@@ -19,6 +19,7 @@ type gateway struct {
 
 	llm *llm.Client
 	rag pb.RagServiceClient
+	py  *tools.RunPython // 파이썬 샌드박스. 요청마다 새 WASM 인스턴스를 만들어 실행하므로 같이 써도 된다
 }
 
 // Generate 는 Spring 이 부르는 RPC 다. 대화 이력을 받아 답변을 조각조각 스트리밍한다.
@@ -40,6 +41,7 @@ func (g *gateway) Generate(req *pb.ChatRequest, stream grpc.ServerStreamingServe
 	toolset := []tools.Tool{
 		tools.CurrentTime{},
 		tools.SearchMemory{RAG: g.rag, ConversationID: req.GetConversationId()},
+		g.py,
 	}
 
 	// 3. 도구 루프 실행. 답변 텍스트가 나올 때마다 바로 Spring 으로 보낸다.

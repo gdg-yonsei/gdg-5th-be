@@ -6,6 +6,7 @@
 // 답하는 규칙 (마지막 메시지 기준)
 //   - "몇 시" 포함 → get_current_time 도구 호출
 //   - "학교" 포함 → search_memory 도구 호출
+//   - "계산" 포함 → run_python 도구 호출 (1~100 소수 합)
 //   - 도구 결과(role=tool) → 그 결과를 그대로 읽어주는 텍스트
 //   - 그 외 → 고정 인사
 package main
@@ -63,6 +64,8 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		send(toolCall("get_current_time", `{}`))
 	case last.Role != "tool" && strings.Contains(last.Content, "학교"):
 		send(toolCall("search_memory", `{"query":"사용자의 학교"}`))
+	case last.Role != "tool" && strings.Contains(last.Content, "계산"):
+		send(toolCall("run_python", `{"code":"print(sum(p for p in range(2, 101) if all(p % d for d in range(2, p))))"}`))
 	default:
 		text := "(mock) 안녕하세요! 무엇을 도와드릴까요?"
 		if last.Role == "tool" {
