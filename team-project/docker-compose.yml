@@ -62,6 +62,9 @@ services:
       RABBITMQ_PORT: 5672
       RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:-gdgoc}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-gdgoc-dev-password}
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "${RAG_HTTP_PORT:-8001}:8000"
       - "${RAG_GRPC_PORT:-50052}:50052"
@@ -70,6 +73,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 120s
     restart: unless-stopped
 
   rabbitmq:
@@ -112,7 +116,7 @@ services:
     restart: "no"
 
   postgres:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg17
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-chatbot}
       POSTGRES_USER: ${POSTGRES_USER:-gdgoc}

@@ -1,5 +1,8 @@
 -- 팀원 3이 메모리 저장과 검색을 구현할 때 사용할 초기 테이블입니다.
 -- 새로운 데이터 볼륨의 첫 실행에서만 자동 적용됩니다.
+-- 기존 볼륨에서는 rag-service 시작 시 memory_store._ensure_schema()가 확장과 컬럼을 추가합니다.
+
+CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS memory_events (
     event_id UUID PRIMARY KEY,
@@ -18,13 +21,15 @@ CREATE TABLE IF NOT EXISTS memory_chunks (
     event_id UUID NOT NULL REFERENCES memory_events (event_id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     content TEXT NOT NULL CHECK (length(btrim(content)) > 0),
+    -- jhgan/ko-sroberta-multitask의 임베딩 차원. 모델을 바꾸면 차원도 맞춰야 합니다.
+    embedding vector(768),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (event_id, chunk_index)
 );
 
--- TODO (팀원 3): 이벤트 중복 처리와 문서 조각 저장을 하나의 트랜잭션으로 구현하세요.
--- TODO (팀원 3): 검색 시 이벤트 테이블과 연결하고 대화 식별자로 조회 범위를 제한하세요.
--- TODO (팀원 3): 임베딩 기반 검색을 구현할 때 벡터 저장 방식과 인덱스를 추가하세요.
+-- 중복 처리·저장 트랜잭션과 대화별 검색은 rag-service/memory_store.py에 있습니다.
+-- 검색은 대화 범위 안에서 정확 검색(전수 비교)을 합니다. HNSW 인덱스는 전체에서 후보를 고른 뒤
+-- 대화 필터를 적용해 결과가 top_k보다 적어질 수 있어 추가하지 않았습니다.
 
 -- TODO (팀원 5): 채팅 목록과 원문 메시지를 보관할 대화 및 메시지 테이블을 설계하세요.
 -- TODO (팀원 5): 대화별 메시지 순서, 최근 갱신 시각 및 메시지 중복 저장 방식을 정의하세요.
