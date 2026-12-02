@@ -29,3 +29,24 @@ CREATE TABLE IF NOT EXISTS memory_chunks (
 -- TODO (팀원 5): 채팅 목록과 원문 메시지를 보관할 대화 및 메시지 테이블을 설계하세요.
 -- TODO (팀원 5): 대화별 메시지 순서, 최근 갱신 시각 및 메시지 중복 저장 방식을 정의하세요.
 -- 위 메모리 테이블은 팀원 3의 검색용 저장소이며 채팅 내역 테이블은 별도로 설계하세요.
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 100),
+    title TEXT NOT NULL CHECK (length(btrim(title)) BETWEEN 1 AND 80),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id UUID PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('done', 'stopped', 'error')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (conversation_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS conversations_updated_idx
+    ON conversations (updated_at DESC);
