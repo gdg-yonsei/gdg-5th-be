@@ -5,10 +5,15 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+
+import com.example.chat.ConversationController.Conversation;
+
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import java.time.OffsetDateTime;
 
 @RestController
 @RequestMapping("/api/conversations")
@@ -16,11 +21,23 @@ public class ConversationController {
     public record CreateRequest(@NotBlank @Size(max = 80) String title) {}
     public record Conversation(String id, String title, String createdAt, String updatedAt) {}
     public record Message(String id, String role, String content, String status, String createdAt) {}
+    private final JdbcTemplate jdbc;
 
+    public ConversationController(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
     @GetMapping
     public List<Conversation> list() {
         // TODO (팀원 5): 데이터베이스에서 최근 갱신 순으로 대화 목록을 조회하세요.
-        return List.of();
+        return jdbc.query(
+            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
+            (rs, rowNum) -> new Conversation(
+                rs.getString("id"),
+                rs.getString("title"),
+                rs.getObject("created_at", OffsetDateTime.class).toInstant().toString(),
+                rs.getObject("updated_at", OffsetDateTime.class).toInstant().toString()
+            )
+        );
     }
 
     @PostMapping
