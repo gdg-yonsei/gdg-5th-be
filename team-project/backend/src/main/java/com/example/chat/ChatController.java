@@ -8,11 +8,13 @@ import io.grpc.stub.ClientResponseObserver;
 import jakarta.annotation.PreDestroy;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -27,15 +29,18 @@ public class ChatController {
     private final LlmGatewayClient gateway;
     private final long timeoutMillis;
     private final long heartbeatMillis;
+    private final MemoryEventPublisher memoryEventPublisher;
     private final ScheduledExecutorService heartbeats = Executors.newSingleThreadScheduledExecutor();
 
     public ChatController(LlmGatewayClient gateway,
+                          MemoryEventPublisher memoryEventPublisher,
                           @Value("${app.chat.timeout-ms}") long timeoutMillis,
                           @Value("${app.chat.heartbeat-ms}") long heartbeatMillis) {
         if (timeoutMillis <= 0 || heartbeatMillis <= 0) {
             throw new IllegalArgumentException("Chat timeout and heartbeat must be positive");
         }
         this.gateway = gateway;
+        this.memoryEventPublisher = memoryEventPublisher;
         this.timeoutMillis = timeoutMillis;
         this.heartbeatMillis = heartbeatMillis;
     }
@@ -142,12 +147,17 @@ public class ChatController {
                 stop();
                 try {
                     // TODO (팀원 5): answer.toString()을 저장하고 대화 갱신 시각을 반영하세요.
-                    // TODO (팀원 4): 정상 완료된 답변으로 메모리 추가 이벤트를 비동기 발행하세요.
                     emitter.send(SseEmitter.event().name("done")
                         .data(Map.of("conversationId", body.conversationId()), MediaType.APPLICATION_JSON));
                     emitter.complete();
                 } catch (IOException | IllegalStateException error) {
                     emitter.completeWithError(error);
+                    return;
+                }
+                Message userMessage = body.messages().get(body.messages().size() - 1);
+                if ("user".equals(userMessage.role())) {
+                    memoryEventPublisher.publish(MemoryRequestedEvent.create(
+                        body.conversationId(), userMessage.content(), answer.toString()));
                 }
             }
         }
