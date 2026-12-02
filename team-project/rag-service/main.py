@@ -1,5 +1,6 @@
-"""팀원 3: 샘플 응답을 실제 메모리 검색과 저장으로 교체하세요."""
+"""팀원 3: 대화 메모리 검색(Retrieve)과 저장(StoreMemory)을 gRPC와 HTTP로 제공합니다."""
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 
 import grpc
@@ -8,27 +9,30 @@ from pydantic import BaseModel, Field
 
 import chat_pb2 as pb
 import chat_pb2_grpc as rpc
+import memory_store
 
 logger = logging.getLogger("uvicorn.error")
 
-SAMPLE_MEMORY = {
-    "id": "sample-memory-1",
-    "content": "유저는 현재 연세대학교에 재학중이다.",
-    "score": 1.0,
-}
-
 class RagService(rpc.RagServiceServicer):
     async def Retrieve(self, request, context):
-        # TODO (팀원 3): 데이터베이스에서 대화별 메모리와 관련 문서 조각을 조회하세요.
-        return pb.RetrieveResponse(chunks=[pb.ContextChunk(**SAMPLE_MEMORY)])
+        chunks = await asyncio.to_thread(
+            memory_store.search, request.conversation_id, request.query
+        )
+        return pb.RetrieveResponse(chunks=[pb.ContextChunk(**c) for c in chunks])
 
     async def StoreMemory(self, request, context):
-        # TODO (팀원 3): 답변이 완료되면 메모리를 분할하고 임베딩을 생성해 데이터베이스에 저장하세요.
-        logger.info("Mock StoreMemory called (no persistence)")
-        return pb.StoreMemoryResponse(stored=False)
+        stored = await asyncio.to_thread(
+            memory_store.store,
+            request.conversation_id,
+            request.user_message,
+            request.assistant_message,
+        )
+        return pb.StoreMemoryResponse(stored=stored)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 모델 로딩과 스키마 확인은 오래 걸리는 동기 작업이라 스레드에서 실행합니다.
+    await asyncio.to_thread(memory_store.init)
     server = grpc.aio.server()
     rpc.add_RagServiceServicer_to_server(RagService(), server)
     if server.add_insecure_port("[::]:50052") == 0:
@@ -40,26 +44,39 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await server.stop(grace=3)
+        await asyncio.to_thread(memory_store.close)
 
-app = FastAPI(title="RAG Service · Mock", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="RAG Service", version="0.2.0", lifespan=lifespan)
 
 class RetrieveRequest(BaseModel):
     conversation_id: str = Field(min_length=1)
     query: str = Field(min_length=1)
+    top_k: int = Field(default=5, ge=1, le=50)
 
 class MemoryRequest(BaseModel):
     conversation_id: str = Field(min_length=1)
     user_message: str
     assistant_message: str
+    event_id: str | None = None
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "mode": "mock"}
+    return {"status": "ok", "mode": memory_store.mode(), "model": memory_store.EMBEDDING_MODEL}
 
 @app.post("/retrieve")
 async def retrieve(request: RetrieveRequest):
-    return {"chunks": [SAMPLE_MEMORY]}
+    chunks = await asyncio.to_thread(
+        memory_store.search, request.conversation_id, request.query, request.top_k
+    )
+    return {"chunks": chunks}
 
 @app.post("/memories")
 async def store_memory(request: MemoryRequest):
-    return None
+    stored = await asyncio.to_thread(
+        memory_store.store,
+        request.conversation_id,
+        request.user_message,
+        request.assistant_message,
+        request.event_id,
+    )
+    return {"stored": stored}
